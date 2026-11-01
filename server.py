@@ -1,13 +1,19 @@
 import logging
 import os
+try:
+    import certifi
+    os.environ.setdefault("SSL_CERT_FILE", certifi.where())
+except Exception:
+    pass
 import asyncio
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone, timedelta
 
-from fastapi import FastAPI, APIRouter, HTTPException
+from fastapi import FastAPI, APIRouter, HTTPException, Request
 from starlette.middleware.cors import CORSMiddleware
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 import aiohttp
+from telegram import Update
 
 import rates_service as rs
 import bot as botmod
@@ -39,9 +45,9 @@ async def scheduled_snapshot_and_change_check():
 
 async def keep_awake_pinger():
     """Periodically ping the public URL to keep Render instance awake 24/7"""
-    raw_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "https://syria-rates-bot.onrender.com"
+    raw_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "https://syria-rates-bot-8qro.onrender.com"
     ping_url = raw_url.rstrip("/") + "/healthz"
-    await asyncio.sleep(45) # Wait 45s after startup
+    await asyncio.sleep(30) # Wait 30s after startup
     logger.info("Starting Keep-Alive pinger to %s", ping_url)
     while True:
         try:
@@ -65,15 +71,31 @@ async def lifespan(app: FastAPI):
     except Exception as e:
         logger.error("Error creating database indexes: %s", e)
 
-    # start telegram bot (long polling) — don't let a Telegram outage block the API
+    # start telegram bot (webhook preferred on Render to auto-wake on incoming user messages)
     application = None
     try:
         application = botmod.build_application()
         await application.initialize()
         await application.start()
-        await application.updater.start_polling(drop_pending_updates=True)
+
+        raw_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL")
+        use_webhook = os.getenv("USE_WEBHOOK", "true").lower() in ("true", "1", "yes") and bool(raw_url)
+
+        if use_webhook:
+            webhook_url = f"{raw_url.rstrip('/')}/api/telegram/webhook"
+            await application.bot.set_webhook(
+                url=webhook_url,
+                allowed_updates=Update.ALL_TYPES,
+                drop_pending_updates=False
+            )
+            logger.info("Telegram bot registered webhook at %s", webhook_url)
+        else:
+            await application.bot.delete_webhook(drop_pending_updates=False)
+            await application.updater.start_polling(drop_pending_updates=False)
+            logger.info("Telegram bot polling started")
+
         await botmod.set_bot_commands(application.bot)
-        logger.info("Telegram bot polling started and commands set")
+        logger.info("Telegram bot initialized and commands set")
     except Exception as e:
         logger.error("Telegram bot failed to start (REST API will still run): %s", e)
 
@@ -99,9 +121,16 @@ async def lifespan(app: FastAPI):
 
     scheduler.shutdown(wait=False)
     if application is not None:
-        await application.updater.stop()
-        await application.stop()
-        await application.shutdown()
+        try:
+            if application.updater and application.updater.running:
+                await application.updater.stop()
+        except Exception:
+            pass
+        try:
+            await application.stop()
+            await application.shutdown()
+        except Exception as e:
+            logger.warning("Error during telegram bot shutdown: %s", e)
     client.close()
 
 
@@ -118,6 +147,19 @@ async def root_health():
         "bot": "@SyriaRates4Bot",
         "time": datetime.now(timezone.utc).isoformat()
     }
+
+
+@app.post("/telegram/webhook")
+@api.post("/telegram/webhook")
+async def telegram_webhook(request: Request):
+    if botmod.application is not None:
+        try:
+            data = await request.json()
+            update = Update.de_json(data, botmod.application.bot)
+            asyncio.create_task(botmod.application.process_update(update))
+        except Exception as e:
+            logger.error("Error processing telegram update: %s", e)
+    return {"ok": True}
 
 
 @api.get("/")
