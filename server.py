@@ -45,7 +45,7 @@ async def scheduled_snapshot_and_change_check():
 
 async def keep_awake_pinger():
     """Periodically ping the public URL to keep Render instance awake 24/7"""
-    raw_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "https://syria-rates-bot-8qro.onrender.com"
+    raw_url = os.getenv("RENDER_EXTERNAL_URL") or os.getenv("PUBLIC_URL") or "https://syria-rates-bot.onrender.com"
     ping_url = raw_url.rstrip("/") + "/healthz"
     await asyncio.sleep(30) # Wait 30s after startup
     logger.info("Starting Keep-Alive pinger to %s", ping_url)
@@ -85,13 +85,16 @@ async def lifespan(app: FastAPI):
             webhook_url = f"{raw_url.rstrip('/')}/api/telegram/webhook"
             await application.bot.set_webhook(
                 url=webhook_url,
-                allowed_updates=Update.ALL_TYPES,
+                allowed_updates=["message", "callback_query"],
                 drop_pending_updates=False
             )
             logger.info("Telegram bot registered webhook at %s", webhook_url)
         else:
             await application.bot.delete_webhook(drop_pending_updates=False)
-            await application.updater.start_polling(drop_pending_updates=False)
+            await application.updater.start_polling(
+                allowed_updates=["message", "callback_query"],
+                drop_pending_updates=False
+            )
             logger.info("Telegram bot polling started")
 
         await botmod.set_bot_commands(application.bot)
@@ -156,6 +159,10 @@ async def telegram_webhook(request: Request):
         try:
             data = await request.json()
             update = Update.de_json(data, botmod.application.bot)
+            if not botmod.is_private_chat(update):
+                return {"ok": True}
+            if update.message is None and update.callback_query is None:
+                return {"ok": True}
             asyncio.create_task(botmod.application.process_update(update))
         except Exception as e:
             logger.error("Error processing telegram update: %s", e)

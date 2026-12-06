@@ -6,11 +6,15 @@ from datetime import datetime, timezone, timedelta
 
 import re
 import httpx
-from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup
-from telegram.constants import ParseMode
+from telegram import (
+    Update, InlineKeyboardButton, InlineKeyboardMarkup,
+    BotCommand, BotCommandScopeDefault, BotCommandScopeAllGroupChats,
+    BotCommandScopeAllChatAdministrators, BotCommandScopeAllPrivateChats,
+)
+from telegram.constants import ParseMode, ChatType
 from telegram.ext import (
-    Application, CommandHandler, CallbackQueryHandler, MessageHandler, filters,
-    ContextTypes,
+    Application, CommandHandler, CallbackQueryHandler, MessageHandler,
+    TypeHandler, filters, ContextTypes, ApplicationHandlerStop,
 )
 
 import rates_service as rs
@@ -167,6 +171,61 @@ async def is_user_admin(chat_id):
         return False
 
 
+PRIVATE_MSG_FILTER = filters.ChatType.PRIVATE & filters.UpdateType.MESSAGE
+_CHAT_TYPE_CACHE: dict[str, str] = {}
+
+
+def is_private_chat(update: Update | None) -> bool:
+    """Return True strictly for 1-on-1 private chats (never groups, supergroups, or channels)."""
+    if not update:
+        return False
+    chat = update.effective_chat
+    if not chat:
+        return False
+    chat_type = getattr(chat, "type", None)
+    if hasattr(chat_type, "value"):
+        chat_type = chat_type.value
+    return chat_type == ChatType.PRIVATE
+
+
+def is_private_user_id(chat_id) -> bool:
+    """Return True only for positive numeric Telegram user IDs (never negative group/channel IDs)."""
+    try:
+        return not isinstance(chat_id, bool) and int(chat_id) > 0
+    except (TypeError, ValueError):
+        return False
+
+
+async def block_non_private_updates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Global gatekeeper: mute the bot completely outside private 1-on-1 chats."""
+    if not is_private_chat(update):
+        raise ApplicationHandlerStop()
+    if update.message is None and update.callback_query is None:
+        raise ApplicationHandlerStop()
+
+
+async def is_channel_only_target(bot, chat_target) -> bool:
+    """Allow scheduled broadcasts strictly to Telegram channels, never groups or supergroups."""
+    key = str(chat_target).strip()
+    if not key:
+        return False
+    chat_type = _CHAT_TYPE_CACHE.get(key)
+    if chat_type is None:
+        try:
+            chat = await bot.get_chat(chat_id=chat_target)
+            ct = getattr(chat, "type", None)
+            chat_type = ct.value if hasattr(ct, "value") else (str(ct) if ct else None)
+            if chat_type:
+                _CHAT_TYPE_CACHE[key] = chat_type
+        except Exception as e:
+            logger.warning("Could not verify chat type for broadcast target %s: %s", chat_target, e)
+            return False
+    if chat_type != ChatType.CHANNEL:
+        logger.warning("Blocked send to %s (chat_type=%s; groups are muted)", chat_target, chat_type)
+        return False
+    return True
+
+
 async def check_mandatory_sub(user_id, bot):
     # Admins are exempt from mandatory subscription
     if await is_user_admin(user_id):
@@ -219,6 +278,8 @@ def mandatory_sub_kb(not_joined):
 
 
 async def enforce_subscription(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update):
+        return False
     user = update.effective_user
     if not user:
         return True
@@ -549,6 +610,8 @@ async def gold_text(data):
 
 # ----------------------------- command handlers -----------------------------
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     await track_user(update.effective_user)
     if not await enforce_subscription(update, context):
         return
@@ -556,12 +619,16 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_help(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await update.message.reply_text(HELP, parse_mode=ParseMode.HTML, reply_markup=back_main_kb())
 
 
 async def cmd_rates(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await track_user(update.effective_user)
@@ -571,6 +638,8 @@ async def cmd_rates(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_gold(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     data = await rs.get_rates()
@@ -585,6 +654,8 @@ def _arg_code(context):
 
 
 async def cmd_rate(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     code = _arg_code(context)
@@ -598,18 +669,24 @@ async def cmd_rate(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_history(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await update.message.reply_text("عذراً، تم إلغاء هذه الميزة من قبل الإدارة.")
 
 
 async def cmd_chart(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await update.message.reply_text("عذراً، تم إلغاء هذه الميزة من قبل الإدارة.")
 
 
 async def cmd_convert(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await update.message.reply_text("🔄 اختر العملة لبدء عملية التحويل منها أو إليها:",
@@ -617,6 +694,8 @@ async def cmd_convert(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     await track_user(update.effective_user)
@@ -625,6 +704,8 @@ async def cmd_alerts(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message:
+        return
     if not await enforce_subscription(update, context):
         return
     text = (
@@ -637,6 +718,8 @@ async def cmd_contact(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 
 async def cmd_admin(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message or not update.effective_user:
+        return
     user_id = update.effective_user.id
     if await is_user_admin(user_id):
         await send_admin_panel(update, context)
@@ -894,6 +977,8 @@ async def show_links_view(q, settings):
 
 # ----------------------------- callback router -----------------------------
 async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.callback_query or not update.effective_user:
+        return
     q = update.callback_query
     await q.answer()
     
@@ -1275,6 +1360,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ----------------------------- text (state) handler -----------------------------
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_private_chat(update) or not update.message or not update.message.text:
+        return
     text = update.message.text.strip()
     
     # 1. Admin Auth Trigger
@@ -1322,6 +1409,20 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not text.startswith("@"):
                 await update.message.reply_text("⚠️ خطأ: يجب أن يبدأ المعرّف بـ @")
                 return
+            try:
+                chat = await context.bot.get_chat(chat_id=text)
+                ct = getattr(chat, "type", None)
+                chat_type = ct.value if hasattr(ct, "value") else str(ct)
+                if chat_type != ChatType.CHANNEL:
+                    await update.message.reply_text(
+                        "⚠️ <b>لا يمكن إضافة القروبات إلى قائمة البث التلقائي!</b>\n\n"
+                        f"المعرف <code>{text}</code> عبارة عن مجموعة ({chat_type})، والبوت مكتوم نهائياً في القروبات.\n"
+                        "يمكنك إضافة القنوات (Channels) فقط.",
+                        parse_mode=ParseMode.HTML
+                    )
+                    return
+            except Exception:
+                pass
             await db.settings.update_one({"_id": "settings"}, {"$addToSet": {"broadcast_channels": text}}, upsert=True)
             await update.message.reply_text(f"✅ تم إضافة القناة <code>{text}</code> للبث التلقائي.", parse_mode=ParseMode.HTML)
             await send_admin_panel(update, context)
@@ -1389,7 +1490,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await update.message.reply_text(f"📣 جارٍ الإذاعة إلى {len(users)} مستخدم...")
             for u in users:
                 cid = u.get("chat_id")
-                if not cid:
+                if not is_private_user_id(cid):
                     continue
                 try:
                     await context.bot.send_message(chat_id=cid, text=text)
@@ -1525,6 +1626,8 @@ async def broadcast_rates_to_channels(bot):
     data = await rs.get_rates(force=True)
     text = await all_rates_text(data)
     for chan in channels:
+        if not await is_channel_only_target(bot, chan):
+            continue
         try:
             await bot.send_message(chat_id=chan, text=text, parse_mode=ParseMode.HTML)
             logger.info("Sent rates update to channel: %s", chan)
@@ -1569,6 +1672,8 @@ async def check_and_broadcast_rate_changes(bot):
             logger.info(f"USD rate changed from {last_usd} to {current_usd}. Broadcasting updates...")
             text = f"🚨 <b>تغير أسعار الصرف مقابل الليرة السورية</b>\n\n• سعر الدولار السابق: {fmt(last_usd)} ل.س\n• سعر الدولار الحالي: <b>{fmt(current_usd)}</b> ل.س\n\n" + await all_rates_text(data)
             for chan in channels:
+                if not await is_channel_only_target(bot, chan):
+                    continue
                 try:
                     await bot.send_message(chat_id=chan, text=text, parse_mode=ParseMode.HTML)
                 except Exception as e:
@@ -1594,6 +1699,8 @@ async def check_alerts():
         return
     data = await rs.get_rates()
     for a in active:
+        if not is_private_user_id(a.get("chat_id")):
+            continue
         if a["code"] in data["currencies"]:
             entry = data["currencies"][a["code"]]
             cur = market_mid_for(entry)
@@ -1628,7 +1735,6 @@ async def check_alerts():
 
 
 async def set_bot_commands(bot):
-    from telegram import BotCommand
     commands = [
         BotCommand("start", "تشغيل البوت والتحقق 🇸🇾"),
         BotCommand("rates", "عرض أسعار الصرف في سوريا 📈"),
@@ -1639,7 +1745,10 @@ async def set_bot_commands(bot):
         BotCommand("help", "مساعدة وتعليمات الاستخدام ℹ️")
     ]
     try:
-        await bot.set_my_commands(commands)
+        await bot.delete_my_commands(scope=BotCommandScopeDefault())
+        await bot.delete_my_commands(scope=BotCommandScopeAllGroupChats())
+        await bot.delete_my_commands(scope=BotCommandScopeAllChatAdministrators())
+        await bot.set_my_commands(commands, scope=BotCommandScopeAllPrivateChats())
     except Exception as e:
         logger.warning(f"Failed to set bot commands: {e}")
 
@@ -1649,18 +1758,19 @@ def build_application():
     global application
     token = __import__("os").environ.get("TELEGRAM_TOKEN") or __import__("os").environ.get("BOT_TOKEN")
     application = Application.builder().token(token).build()
-    application.add_handler(CommandHandler("start", cmd_start))
-    application.add_handler(CommandHandler("help", cmd_help))
-    application.add_handler(CommandHandler("rates", cmd_rates))
-    application.add_handler(CommandHandler("rate", cmd_rate))
-    application.add_handler(CommandHandler("gold", cmd_gold))
-    application.add_handler(CommandHandler("history", cmd_history))
-    application.add_handler(CommandHandler("chart", cmd_chart))
-    application.add_handler(CommandHandler("convert", cmd_convert))
-    application.add_handler(CommandHandler("alerts", cmd_alerts))
-    application.add_handler(CommandHandler("contact", cmd_contact))
-    application.add_handler(CommandHandler("support", cmd_contact))
-    application.add_handler(CommandHandler("admin", cmd_admin))
+    application.add_handler(TypeHandler(Update, block_non_private_updates), group=-1)
+    application.add_handler(CommandHandler("start", cmd_start, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("help", cmd_help, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("rates", cmd_rates, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("rate", cmd_rate, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("gold", cmd_gold, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("history", cmd_history, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("chart", cmd_chart, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("convert", cmd_convert, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("alerts", cmd_alerts, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("contact", cmd_contact, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("support", cmd_contact, filters=PRIVATE_MSG_FILTER))
+    application.add_handler(CommandHandler("admin", cmd_admin, filters=PRIVATE_MSG_FILTER))
     application.add_handler(CallbackQueryHandler(on_callback))
-    application.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
+    application.add_handler(MessageHandler(PRIVATE_MSG_FILTER & filters.TEXT & ~filters.COMMAND, on_text))
     return application
